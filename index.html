@@ -71,6 +71,7 @@
   .act.liked svg { fill: var(--accent); }
   .act.saved svg { fill: #ffc83d; }
   .act.speaking .ic { background: var(--accent); animation: speak-pulse 1.2s ease-in-out infinite; }
+  .act.paused .ic { background: var(--accent); }
   @keyframes speak-pulse { 50% { box-shadow: 0 0 0 8px rgba(254,44,85,.25); } }
   /* Hidden when the browser has no speech synthesis */
   body.no-tts [data-act="listen"], body.no-tts #sheetListen { display: none; }
@@ -157,7 +158,8 @@
   <symbol id="i-read" viewBox="0 0 24 24"><path d="M21 5c-1.1-.35-2.3-.5-3.5-.5-1.95 0-4.05.4-5.5 1.5-1.45-1.1-3.55-1.5-5.5-1.5S2.45 4.9 1 6v14.65c0 .25.25.5.5.5.1 0 .15-.05.25-.05C3.1 20.45 5.05 20 6.5 20c1.95 0 4.05.4 5.5 1.5 1.35-.85 3.8-1.5 5.5-1.5 1.65 0 3.35.3 4.75 1.05.1.05.15.05.25.05.25 0 .5-.25.5-.5V6c-.6-.45-1.25-.75-2-1zm0 13.5c-1.1-.35-2.3-.5-3.5-.5-1.7 0-4.15.65-5.5 1.5V8c1.35-.85 3.8-1.5 5.5-1.5 1.2 0 2.4.15 3.5.5v11.5z"/></symbol>
   <symbol id="i-save" viewBox="0 0 24 24"><path d="M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z"/></symbol>
   <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></symbol>
-  <symbol id="i-stop" viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></symbol>
   <symbol id="i-share" viewBox="0 0 24 24"><path d="M14 9V5l7 7-7 7v-4.1c-5 0-8.5 1.6-11 5.1 1-5 4-10 11-11z"/></symbol>
 </svg>
 
@@ -283,8 +285,8 @@ function observeCards() {
     entries.forEach(e => {
       if (e.isIntersecting) {
         current = +e.target.dataset.i;
-        // Swiping to another post stops reading the previous one.
-        if (speakingIdx >= 0 && speakingIdx !== current && !$("#sheetWrap").classList.contains("open")) stopSpeaking();
+        // Swiping to another post pauses the reading; swipe back and tap Resume to continue.
+        if (speakingIdx >= 0 && speakingIdx !== current && !$("#sheetWrap").classList.contains("open")) pauseSpeaking();
         document.querySelectorAll("#progress i").forEach((d, j) => d.classList.toggle("on", j === current));
       }
     });
@@ -312,36 +314,29 @@ function heartPop(card, x, y) {
   card.appendChild(s); setTimeout(() => s.remove(), 800);
 }
 
-/* ---------- text to speech (browser built-in voices) ---------- */
-const tts = window.speechSynthesis;
-if (!tts) document.body.classList.add("no-tts");
+/* ---------- text to speech: Mesmer's "Paradee" engine ----------
+   Runs on the device (WebAssembly); the engine and ~1 MB voice model load from mesmer.tools,
+   which allows cross-site use. Voice "Heart" (US female). Credits: Paradee-8M by Sahil Mahendrakar,
+   distilled from Kokoro-82M by hexgrad; Apache-2.0. https://mesmer.tools/free-tools/tts-generator */
+const PARADEE_URL = "https://mesmer.tools/paradee/v3/paradee.mjs";
+if (!window.AudioContext || !window.WebAssembly) document.body.classList.add("no-tts");
 let speakingIdx = -1; // card being read aloud, or -1
-let speakRun = 0;     // bumped on every stop, so callbacks from an older reading are ignored
+let speakRun = 0;     // bumped on every stop, so an older reading's loop knows to quit
 let readerIdx = -1;   // card open in the reader sheet
+let paused = false;   // the current reading is paused: its audio clock is suspended, so it resumes in place
+let enginePromise = null; // loaded on the first Listen, then reused
+let audioCtx = null;
+let sources = [];     // audio pieces scheduled for the current reading
 
-// Voices don't report gender, so pick a female voice by name. Covers the common built-in voices on
-// Windows (Microsoft), macOS/iOS (Apple), Android/Chrome (Google) and Edge's online "Natural" voices.
-const FEMALE_VOICE = /female|woman|zira|aria|jenny|hazel|susan|libby|sonia|maisie|emma|michelle|ava|ana\b|clara|natasha|catherine|heera|neerja|linda|eva|samantha|victoria|karen|moira|tessa|fiona|veena|allison|serena|kate|siri.*female|google us english|google uk english female/i;
-const MALE_VOICE = /\bmale\b|david|mark|george|guy|ryan|christopher|eric|roger|steffan|thomas|william|daniel|alex\b|fred|oliver|arthur|aaron|rishi|tom\b|gordon|lee\b|google uk english male/i;
-let femaleVoice = null;
-
-function pickFemaleVoice() {
-  const voices = tts?.getVoices() || [];
-  // Match on the voice's own name only, not the "- English (United Kingdom)" language suffix.
-  const nameOf = v => v.name.split(" - ")[0];
-  const female = voices.filter(v => FEMALE_VOICE.test(nameOf(v)) && !MALE_VOICE.test(nameOf(v).replace(/female/i, "")));
-  // Prefer English, then natural/enhanced-quality voices, then the US accent.
-  const score = v => (v.lang.startsWith("en") ? 4 : 0) + (/natural|neural|online|enhanced|premium/i.test(v.name) ? 2 : 0) + (v.lang === "en-US" ? 1 : 0);
-  femaleVoice = female.sort((a, b) => score(b) - score(a))[0] || null;
-}
-if (tts) {
-  pickFemaleVoice();
-  // Many browsers load their voice list asynchronously.
-  tts.addEventListener?.("voiceschanged", pickFemaleVoice);
+function loadEngine() {
+  enginePromise ??= import(PARADEE_URL)
+    .then(m => m.loadParadee({ model: "v3" }))
+    .catch(err => { enginePromise = null; throw err; }); // allow a retry after a network error
+  return enginePromise;
 }
 
-// Chrome silently stops a single utterance after ~15s, so speak sentence-sized chunks one after another.
-function speechChunks(text, max = 220) {
+// Feed the engine the post in pieces, so a very long post never goes in as one block.
+function speechChunks(text, max = 1000) {
   const sentences = text.match(/[^.!?…]+[.!?…]+["'”’)\]]*\s*|[^.!?…]+$/g) || [text];
   const out = [];
   let buf = "";
@@ -359,50 +354,116 @@ function speechChunks(text, max = 220) {
   return out.map(c => c.trim()).filter(Boolean);
 }
 
+// Button look per state: [icon, card label, reader-sheet label]
+const SPEAK_LOOK = {
+  idle:    ["#i-speaker", "Listen", "🔊 Listen"],
+  playing: ["#i-pause",   "Pause",  "⏸ Pause"],
+  paused:  ["#i-play",    "Resume", "▶ Resume"],
+};
+const speakState = i => i < 0 || i !== speakingIdx ? "idle" : paused ? "paused" : "playing";
+
 function updateSpeakingUI() {
   document.querySelectorAll('[data-act="listen"]').forEach(b => {
-    const on = +b.closest(".card").dataset.i === speakingIdx;
-    b.classList.toggle("speaking", on);
-    b.querySelector("use").setAttribute("href", on ? "#i-stop" : "#i-speaker");
-    b.querySelector(".lbl").textContent = on ? "Stop" : "Listen";
+    const state = speakState(+b.closest(".card").dataset.i);
+    b.classList.toggle("speaking", state === "playing");
+    b.classList.toggle("paused", state === "paused");
+    b.querySelector("use").setAttribute("href", SPEAK_LOOK[state][0]);
+    b.querySelector(".lbl").textContent = SPEAK_LOOK[state][1];
   });
-  $("#sheetListen").textContent = readerIdx >= 0 && readerIdx === speakingIdx ? "■ Stop" : "🔊 Listen";
+  $("#sheetListen").textContent = SPEAK_LOOK[speakState(readerIdx)][2];
 }
 
 function stopSpeaking() {
   speakRun++;
   speakingIdx = -1;
-  tts?.cancel();
+  sources.forEach(s => { try { s.stop(); } catch {} });
+  sources = [];
+  if (paused) { paused = false; audioCtx?.resume(); }
   updateSpeakingUI();
 }
 
-function speak(i) {
+// Pausing suspends the audio clock: queued audio freezes in place, and the generator
+// (which only works ~8 s ahead of that clock) waits too. Resuming carries on from the same word.
+function pauseSpeaking() {
+  if (speakingIdx < 0 || paused) return;
+  paused = true;
+  audioCtx?.suspend();
+  updateSpeakingUI();
+}
+
+function resumeSpeaking() {
+  if (!paused) return;
+  paused = false;
+  audioCtx?.resume(); // called from a tap or key press, which mobile browsers require
+  updateSpeakingUI();
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function speak(i) {
   const it = items[i];
-  if (!tts || !it) return;
+  if (!it) return;
   stopSpeaking();
   const run = speakRun;
   speakingIdx = i;
   updateSpeakingUI();
-  const queue = speechChunks(`${it.title}. By ${it.author}. ${it.plain}`);
-  const next = () => {
-    if (run !== speakRun) return;
-    const text = queue.shift();
-    if (!text) return stopSpeaking(); // finished
-    const u = new SpeechSynthesisUtterance(text);
-    // Female voice when the device has one; otherwise the browser's default voice.
-    if (femaleVoice) { u.voice = femaleVoice; u.lang = femaleVoice.lang; }
-    u.onend = next;
-    u.onerror = e => {
-      if (run !== speakRun || e.error === "interrupted" || e.error === "canceled") return;
-      toast("Couldn't read this post aloud");
-      stopSpeaking();
-    };
-    tts.speak(u);
-  };
-  next();
+  // Create/resume audio during the tap itself; mobile browsers keep it muted otherwise.
+  audioCtx ??= new AudioContext();
+  audioCtx.resume();
+
+  let engine;
+  try {
+    if (!enginePromise) toast("Loading voice…");
+    engine = await loadEngine();
+  } catch (err) {
+    console.error("TTS engine failed to load:", err);
+    if (run === speakRun) { toast("Couldn't load the voice. Check your connection."); stopSpeaking(); }
+    return;
+  }
+
+  let at = audioCtx.currentTime + 0.1; // when the next piece starts playing
+  let last = null;
+  let done = false;    // set once every piece has been scheduled
+  try {
+    for (const part of speechChunks(`${it.title}. By ${it.author}. ${it.plain}`)) {
+      for await (const pcm of engine.stream(part)) { // Float32Array pieces, 24 kHz mono
+        if (run !== speakRun) return;
+        const buf = audioCtx.createBuffer(1, pcm.length, engine.sampleRate);
+        buf.copyToChannel(pcm, 0);
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.connect(audioCtx.destination);
+        at = Math.max(at, audioCtx.currentTime + 0.05);
+        src.start(at);
+        at += buf.duration;
+        sources.push(src);
+        last = src;
+        src.onended = () => {
+          sources = sources.filter(s => s !== src);
+          if (src === last && run === speakRun && done) stopSpeaking(); // finished the post
+        };
+        // Stay about 8 s ahead of playback rather than synthesising the whole post at once,
+        // so the page stays responsive on long posts.
+        while (at - audioCtx.currentTime > 8) {
+          await sleep(300);
+          if (run !== speakRun) return;
+        }
+      }
+    }
+  } catch (err) {
+    console.error("TTS failed:", err);
+    if (run === speakRun) { toast("Couldn't read this post aloud"); stopSpeaking(); }
+    return;
+  }
+  done = true;
+  if (!last || (run === speakRun && !sources.length)) stopSpeaking(); // nothing queued, or it already ended
 }
 
-function toggleSpeak(i) { speakingIdx === i ? stopSpeaking() : speak(i); }
+// Same post: pause or resume. Another post: drop the current reading and start that one.
+function toggleSpeak(i) {
+  if (i !== speakingIdx) return speak(i);
+  paused ? resumeSpeaking() : pauseSpeaking();
+}
 
 function openReader(it) {
   readerIdx = items.indexOf(it);
@@ -448,7 +509,7 @@ feedEl.addEventListener("dblclick", e => {
 $("#sheetClose").onclick = closeReader;
 $("#sheetListen").onclick = () => toggleSpeak(readerIdx);
 // Don't keep talking after the page is closed or reloaded.
-addEventListener("pagehide", () => tts?.cancel());
+addEventListener("pagehide", stopSpeaking);
 $("#sheetWrap").addEventListener("click", e => { if (e.target.id === "sheetWrap") closeReader(); });
 
 document.addEventListener("keydown", e => {
